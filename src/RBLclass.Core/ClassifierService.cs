@@ -159,7 +159,10 @@ namespace RBLclass.Core
                 // Experimental (v2.12.0.0): an encrypted mail readable decrypted in
                 // memory is rebuilt, encrypted again and created as S/MIME in each
                 // destination. Any failure falls through to the standard path below.
+                // v2.14.0.0 B3: only when the request changes this mail's content;
+                // otherwise the standard path keeps it encrypted (store-level filing).
                 if (wasProtected && request.ReencryptProtected && _rebuilder != null
+                    && ChangesContent(request, item)
                     && TryReencrypt(item, request, acc, sourceFolder, conversationKey))
                     return;
 
@@ -193,7 +196,10 @@ namespace RBLclass.Core
                                 continue;
                             }
                             acc.Moved++;
-                            if (sourceFolder != null)
+                            // An untracked ref (protected mail filed at store level,
+                            // new EntryID unknown, v2.14.0.0 A2) is filed but cannot
+                            // be undone or copied.
+                            if (sourceFolder != null && filedRef.IsTracked)
                                 acc.Moves.Add(new UndoableMove(filedRef, sourceFolder));
 
                             // Opt-in guardrail: leave a copy in the source
@@ -202,7 +208,7 @@ namespace RBLclass.Core
                             // the displayed folder) and BEFORE stripping so
                             // the guardrail copy keeps its attachments. Its
                             // failure never fails the filing itself.
-                            if (request.SafetyCopy)
+                            if (request.SafetyCopy && filedRef.IsTracked)
                             {
                                 try
                                 {
@@ -211,10 +217,11 @@ namespace RBLclass.Core
                                     if (deletedItems != null)
                                     {
                                         var safety = _store.CopyItemToFolder(filedRef, deletedItems);
-                                        if (safety != null)
+                                        if (safety != null && safety.IsTracked)
                                         {
                                             acc.CreatedCopies.Add(safety);
-                                            TraceProtectionAfter(protectionBefore, "safety-copy", safety);
+                                            if (!safety.ProtectionVerified)
+                                                TraceProtectionAfter(protectionBefore, "safety-copy", safety);
                                         }
                                     }
                                 }
@@ -229,7 +236,7 @@ namespace RBLclass.Core
                         {
                             filedRef = _store.CopyItemToFolder(item, destination, markAsRead);
                             acc.Copies++;
-                            if (filedRef != null) acc.CreatedCopies.Add(filedRef);
+                            if (filedRef != null && filedRef.IsTracked) acc.CreatedCopies.Add(filedRef);
                         }
                         filed++;
 
@@ -245,8 +252,14 @@ namespace RBLclass.Core
                             // Reported like the adapter's own strip guard.
                             if (request.RemoveAttachments)
                                 acc.EncryptedSkips++;
-                            WarnIfProtectionLost(filedRef, moveSlot ? "move" : "copy");
-                            TraceProtectionAfter(protectionBefore, moveSlot ? "move" : "copy", filedRef);
+                            // A store-level filing already read the stored row back
+                            // as encrypted (v2.14.0.0 A2); the object model could
+                            // return the decrypted in-memory item instead.
+                            if (filedRef.IsTracked && !filedRef.ProtectionVerified)
+                            {
+                                WarnIfProtectionLost(filedRef, moveSlot ? "move" : "copy");
+                                TraceProtectionAfter(protectionBefore, moveSlot ? "move" : "copy", filedRef);
+                            }
                         }
                         else if (filedRef != null)
                         {
@@ -316,6 +329,7 @@ namespace RBLclass.Core
         {
             // 1. Only encrypted mail readable decrypted in memory qualifies. The
             //    other verdicts are expected cases, not fallbacks.
+            ReencryptStep("eligibility", item);
             MailProtectionState state;
             try { state = _store.GetProtectionState(item); }
             catch { state = null; }
@@ -338,6 +352,7 @@ namespace RBLclass.Core
             }
 
             // 2. The certificate, resolved once per user action.
+            ReencryptStep("certificate", item);
             var session = acc.Reencrypt;
             if (!session.CertificateResolved)
             {
@@ -357,6 +372,7 @@ namespace RBLclass.Core
             }
 
             // 3. The content as decrypted in memory.
+            ReencryptStep("read", item);
             MailContent content;
             try { content = _rebuilder.ReadDecryptedContent(item); }
             catch { content = null; }
@@ -400,6 +416,7 @@ namespace RBLclass.Core
             }
 
             // 5. Plan the rebuilt content and build its MIME entity.
+            ReencryptStep("build", item);
             byte[] mime;
             int partCount;
             try
@@ -420,6 +437,7 @@ namespace RBLclass.Core
             content = null; // the plaintext is no longer needed once built
 
             // 6. Encrypt, then wipe the plaintext entity.
+            ReencryptStep("encrypt", item);
             byte[] payload;
             try { payload = _rebuilder.Encrypt(mime, certificate.Thumbprint); }
             catch { payload = null; }
@@ -432,6 +450,7 @@ namespace RBLclass.Core
             foreach (var destination in request.Destinations)
             {
                 MailItemRef copy;
+                ReencryptStep("create", item);
                 try { copy = _rebuilder.CreateEncryptedCopy(item, destination, payload, request.MarkAsRead); }
                 catch { copy = null; }
                 if (copy == null)
@@ -442,6 +461,7 @@ namespace RBLclass.Core
                 copies.Add(copy);
 
                 bool verified;
+                ReencryptStep("verify", item);
                 try { verified = _rebuilder.VerifyEncryptedCopy(copy); }
                 catch { verified = false; }
                 if (!verified)
@@ -453,7 +473,10 @@ namespace RBLclass.Core
 
             // 8. The original goes to Deleted Items unless "keep a copy" is on.
             if (!request.KeepCopy)
+            {
+                ReencryptStep("original", item);
                 MoveOriginalToDeletedItems(item, sourceFolder, acc);
+            }
 
             acc.Processed++;
             acc.Reencrypted++;
@@ -464,6 +487,28 @@ namespace RBLclass.Core
                 copies.Count, partCount, certificate.Thumbprint, item.EntryId);
             return true;
         }
+
+        /// <summary>
+        /// True when filing <paramref name="item"/> would change its content: all
+        /// attachments removed, the external banner stripped, or at least one of its
+        /// attachments (or body images) deleted or saved out in the modal. Only then
+        /// is re-encryption worth it (v2.14.0.0 B3): plain filing of a protected
+        /// mail already keeps it encrypted at store level.
+        /// </summary>
+        private static bool ChangesContent(ClassifyRequest request, MailItemRef item) =>
+            request.RemoveAttachments
+            || request.StripBanner
+            || request.AttachmentDispositions.Any(d => d.Item.StoreId == item.StoreId
+                                                       && d.Item.EntryId == item.EntryId
+                                                       && d.Action != AttachmentDispositionAction.Keep);
+
+        /// <summary>
+        /// Breadcrumb before each re-encryption step, at Information because the
+        /// target runs without diagnostic logging (v2.14.0.0 B2): after a crash, the
+        /// last line names the step. No subject, body, address or file name.
+        /// </summary>
+        private void ReencryptStep(string step, MailItemRef item) =>
+            _log.Information("Re-encrypted filing step {Step} ({EntryId})", step, item.EntryId);
 
         private bool FallBack(MailItemRef item, ReencryptOutcome reason, ClassifyAccumulator acc)
         {
@@ -517,6 +562,9 @@ namespace RBLclass.Core
                 acc.Errors++;
                 return;
             }
+            // Moved at store level (v2.14.0.0 A2) without a known new EntryID:
+            // a store-level move never decrypts, so there is nothing to check.
+            if (!moved.IsTracked || moved.ProtectionVerified) return;
 
             bool stillProtected;
             try { stillProtected = _store.IsEncryptedMail(moved); }
