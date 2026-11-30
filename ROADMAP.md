@@ -650,6 +650,11 @@ without ever opening it through the Outlook object model, so nothing is
 decrypted and nothing is re-encrypted. B keeps re-encryption as an
 experimental, off-by-default feature and fixes what the target exposed.
 
+**Target confirmation (2026-11-30, latest beta, reported on [#62]).** Encrypted mail is filed
+unchanged, attachments included, by default. The experimental attachment removal and
+re-encryption works. The feature stays experimental and off by default until it has had
+more testing. The "pending tests" notes below date from before this confirmation.
+
 ### A — Store-level filing of protected mail (default)
 
 - [x] **A1.** Add `MapiMessageMover` (internal, `RBLclass.Outlook.Adapter`):
@@ -699,7 +704,7 @@ experimental, off-by-default feature and fixes what the target exposed.
          failure too.
       UI thread only (STA), like every other adapter call.
 
-- [ ] **A2.** Route protected mail through A1 inside
+- [x] **A2.** Route protected mail through A1 inside
       `OutlookMailStore.MoveItemToFolder` and `CopyItemToFolder` (requires:
       A1). Every caller is then covered without change: classify (move,
       copy, multi-destination, keep a copy, safety copy to Deleted Items),
@@ -775,7 +780,7 @@ experimental, off-by-default feature and fixes what the target exposed.
 
 ### B — Experimental re-encryption fixes
 
-- [ ] **B1.** Emit the envelope Stormshield uses: RSA PKCS#1 v1.5 key
+- [x] **B1.** Emit the envelope Stormshield uses: RSA PKCS#1 v1.5 key
       transport. Add `CmsEnvelopeBuilder` in `RBLclass.Core` (pure managed,
       netstandard2.0, no new dependency) and use it from
       `OutlookMailRebuilder.Encrypt` in place of `EnvelopedCms`.
@@ -825,7 +830,7 @@ experimental, off-by-default feature and fixes what the target exposed.
       sink is not buffered, so the last line written before a crash
       survives.
 
-- [ ] **B3.** Re-encrypt only when it buys something (requires: A2). With
+- [x] **B3.** Re-encrypt only when it buys something (requires: A2). With
       A2, the standard path keeps a protected mail encrypted, so rebuilding
       it is only needed to change its content. In `ClassifierService`, call
       `TryReencrypt` only when `ReencryptProtected` is on **and** the request
@@ -853,7 +858,7 @@ experimental, off-by-default feature and fixes what the target exposed.
       - shipped, pending tests (not verifiable on the dev machine per the
       testing strategy above; re-verify the real-target case above)
 
-- [ ] **B4.** Create the re-encrypted copy without ever reading its payload
+- [x] **B4.** Create the re-encrypted copy without ever reading its payload
       back (2.14.0.1, beta2; requires: B3). **Target result of 2026-11-24
       (beta1):** five re-encrypted filings with "remove attachments" all
       stopped at `Re-encryption step payload-check`, ~0.95 s later logged
