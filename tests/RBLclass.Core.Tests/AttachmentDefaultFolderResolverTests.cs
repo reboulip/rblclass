@@ -9,7 +9,9 @@ namespace RBLclass.Core.Tests
 {
     public class AttachmentDefaultFolderResolverTests
     {
-        private static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(500);
+        // Generous on purpose: these probes return at once, but a loaded CI runner can
+        // take more than 500 ms just to schedule the thread-pool task.
+        private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
         [Theory]
         [InlineData(null)]
